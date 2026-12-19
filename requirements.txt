@@ -1,0 +1,2 @@
+# Tkinter is bundled with python.org / Homebrew Python.
+# No extra packages required.
