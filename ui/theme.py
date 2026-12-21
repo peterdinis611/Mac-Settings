@@ -1,9 +1,11 @@
-"""Nočná meracia stanica — teplý atrament, medený signál, Didot čísla."""
+"""Nočná meracia stanica — teplý atrament, medený signál, Libre Bodoni čísla."""
 
 from __future__ import annotations
 
 import tkinter as tk
 from tkinter import font as tkfont
+
+from ui.fonts import register_bundled_fonts
 
 BG = "#12110e"
 SURFACE = "#1b1916"
@@ -30,16 +32,29 @@ ROW_ALT = "#201d19"
 ROW_HOVER = "#2a261f"
 GHOST = "#2a261f"
 
-FONT_UI: tuple = ("Avenir Next", 13)
-FONT_UI_B: tuple = ("Avenir Next", 13, "bold")
-FONT_TITLE: tuple = ("Didot", 30)
-FONT_BRAND: tuple = ("Didot", 22)
-FONT_MONO: tuple = ("Menlo", 11)
-FONT_SMALL: tuple = ("Avenir Next", 11)
-FONT_NUM: tuple = ("Didot", 28)
-FONT_HERO: tuple = ("Didot", 36)
-FONT_TINY: tuple = ("Avenir Next", 10)
-FONT_NAV: tuple = ("Avenir Next", 13)
+FONT_UI: tuple = ("IBM Plex Sans", 13)
+FONT_UI_B: tuple = ("IBM Plex Sans", 13, "bold")
+FONT_TITLE: tuple = ("Libre Bodoni", 30)
+FONT_BRAND: tuple = ("Libre Bodoni", 22)
+FONT_MONO: tuple = ("IBM Plex Mono", 11)
+FONT_SMALL: tuple = ("IBM Plex Sans", 11)
+FONT_NUM: tuple = ("Libre Bodoni", 28)
+FONT_HERO: tuple = ("Libre Bodoni", 36)
+FONT_TINY: tuple = ("IBM Plex Sans", 10)
+FONT_NAV: tuple = ("IBM Plex Sans", 13)
+
+FONT_NAMES = (
+    "FONT_UI",
+    "FONT_UI_B",
+    "FONT_TITLE",
+    "FONT_BRAND",
+    "FONT_MONO",
+    "FONT_SMALL",
+    "FONT_NUM",
+    "FONT_HERO",
+    "FONT_TINY",
+    "FONT_NAV",
+)
 
 _FONT_CACHE: dict[tuple, tkfont.Font] = {}
 
@@ -55,10 +70,11 @@ def resolve_fonts(root: tk.Misc) -> None:
     global FONT_UI, FONT_UI_B, FONT_TITLE, FONT_BRAND, FONT_MONO
     global FONT_SMALL, FONT_NUM, FONT_HERO, FONT_TINY, FONT_NAV
 
+    register_bundled_fonts()
     families = set(root.tk.call("font", "families"))
-    ui = _pick(families, ("Avenir Next", "Avenir", "Gill Sans", "Futura"), "Avenir Next")
-    display = _pick(families, ("Didot", "Bodoni 72", "Hoefler Text", "Palatino"), "Didot")
-    mono = _pick(families, ("Menlo", "PT Mono", "Monaco"), "Menlo")
+    ui = _pick(families, ("IBM Plex Sans", "Avenir Next", "Avenir", "Gill Sans", "Futura"), "Avenir Next")
+    display = _pick(families, ("Libre Bodoni", "Didot", "Bodoni 72", "Hoefler Text", "Palatino"), "Didot")
+    mono = _pick(families, ("IBM Plex Mono", "Menlo", "PT Mono", "Monaco"), "Menlo")
 
     FONT_UI = (ui, 13)
     FONT_UI_B = (ui, 13, "bold")
@@ -71,6 +87,20 @@ def resolve_fonts(root: tk.Misc) -> None:
     FONT_HERO = (display, 34)
     FONT_MONO = (mono, 11)
     _FONT_CACHE.clear()
+    sync_font_modules()
+
+
+def sync_font_modules() -> None:
+    """Widgets import font tuples by value, so refresh those copies after resolve."""
+    import sys
+
+    for mod_name in ("ui.widgets", "ui.window"):
+        module = sys.modules.get(mod_name)
+        if module is None:
+            continue
+        for name in FONT_NAMES:
+            if hasattr(module, name):
+                setattr(module, name, globals()[name])
 
 
 def font_obj(spec: tuple) -> tkfont.Font:

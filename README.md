@@ -64,9 +64,11 @@ python3 -m unittest discover -s tests -v
 ```
 app.py
 scan/     storage · classify · deps · trash
-ui/       theme · widgets · window · errors
+ui/       theme · widgets · window · errors · fonts
 tests/    unit testy
 ```
+
+Písma sú súčasťou aplikácie: IBM Plex Sans, IBM Plex Mono a Libre Bodoni. Licencie sú v `ui/fonts/`. Ak sa súbory nenačítajú, použije sa systémový fallback.
 
 ## Git
 
