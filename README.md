@@ -39,6 +39,7 @@ Ak `python3` nemá Tk, použi plnú cestu:
 | `⌘F` | filter |
 | `⌘0` | Sprievodca |
 | `⌘1` … `⌘4` | Úložisko, Môžeš zmazať, Nesmieš zmazať, Závislosti |
+| `↑` `↓` | v Závislostiach ďalší balík, v strome ďalšia vetva |
 | dvojklik | otvorí položku vo Finderi |
 
 ## Mazanie

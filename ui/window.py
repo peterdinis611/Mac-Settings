@@ -243,6 +243,8 @@ class MacSettingsApp:
         for i, key in enumerate(("storage", "delete", "protect", "deps"), start=1):
             self.root.bind(f"<Command-Key-{i}>", lambda _e, k=key: self.show(k))
         self.root.bind("<Command-f>", self._focus_filter)
+        self.root.bind("<Down>", self._on_arrow)
+        self.root.bind("<Up>", self._on_arrow)
 
     def _card(self, parent: tk.Misc) -> tk.Frame:
         card = tk.Frame(parent, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
@@ -507,6 +509,8 @@ class MacSettingsApp:
         for k, item in self.nav_btns.items():
             item.set_active(k == key)
         self.root.after_idle(self._refresh_visible_tables)
+        if key == "deps":
+            self.root.after_idle(self.dep_tree.focus_set)
 
     def refresh_all(self) -> None:
         if self._scanning:
@@ -894,6 +898,27 @@ class MacSettingsApp:
             self.del_filter.focus_set()
         elif self.page_key == "deps":
             self.dep_filter.focus_set()
+        return "break"
+
+    def _focus_inside(self, widget: tk.Misc | None, ancestor: tk.Misc) -> bool:
+        while widget is not None:
+            if widget == ancestor:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def _on_arrow(self, event):
+        if self.page_key != "deps":
+            return
+        focused = self.root.focus_get()
+        if focused == self.dep_filter.entry:
+            return
+        delta = 1 if event.keysym == "Down" else -1
+        if self._focus_inside(focused, self.dep_view):
+            self.dep_view.move_selection(delta)
+        else:
+            self.dep_tree.move_selection(delta)
+            self.dep_tree.focus_set()
         return "break"
 
     def _reveal_from(self, table: DataTable, iid: str) -> None:

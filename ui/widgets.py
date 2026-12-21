@@ -614,12 +614,18 @@ class DataTable(tk.Frame):
         self.empty_lbl = tk.Label(self.inner, text=self.empty_text, bg=SURFACE, fg=MUTED, font=FONT_UI, pady=28)
         self.body.pack(side="left", fill="both", expand=True)
         self.scroll.pack(side="right", fill="y")
+        self.configure(takefocus=1)
+        self.body.configure(takefocus=1)
 
         self.head.bind("<Configure>", lambda _e: self._layout_head())
         self.body.bind("<Configure>", self._on_body_configure)
         self.inner.bind("<Configure>", lambda _e: self._sync_scroll())
         self._bind_wheel(self.body)
         self._bind_wheel(self.inner)
+        self.bind("<Down>", self._key_down)
+        self.bind("<Up>", self._key_up)
+        self.body.bind("<Down>", self._key_down)
+        self.body.bind("<Up>", self._key_up)
         self.bind("<Enter>", lambda _e: self.body.focus_set())
         self.bind("<Map>", lambda _e: self.after_idle(self.refresh_view))
         self.bind("<Configure>", lambda _e: self.after_idle(self._layout_cells))
@@ -686,6 +692,46 @@ class DataTable(tk.Frame):
         self._paint_selection()
         if self.on_select:
             self.on_select()
+
+    def focus_set(self) -> None:  # type: ignore[override]
+        self.body.focus_set()
+
+    def move_selection(self, delta: int) -> None:
+        ids = [r["iid"] for r in self.rows if r.get("selectable", True)]
+        if not ids:
+            return
+        if self.selected and self.selected[0] in ids:
+            index = ids.index(self.selected[-1] if delta > 0 else self.selected[0])
+            index = max(0, min(len(ids) - 1, index + delta))
+        else:
+            index = 0 if delta > 0 else len(ids) - 1
+        iid = ids[index]
+        self._anchor_iid = iid
+        self.selection_set([iid])
+        self.see(iid)
+
+    def see(self, iid: str) -> None:
+        widgets = self._row_widgets.get(iid)
+        if not widgets:
+            return
+        self.update_idletasks()
+        row_y = widgets["wrap"].winfo_y()
+        row_h = max(widgets["wrap"].winfo_height(), self.ROW_H)
+        total = max(self.inner.winfo_height(), 1)
+        view_top = self.body.canvasy(0)
+        view_h = max(self.body.winfo_height(), 1)
+        if row_y < view_top:
+            self.body.yview_moveto(row_y / total)
+        elif row_y + row_h > view_top + view_h:
+            self.body.yview_moveto(max(0.0, (row_y + row_h - view_h) / total))
+
+    def _key_down(self, _event=None):
+        self.move_selection(1)
+        return "break"
+
+    def _key_up(self, _event=None):
+        self.move_selection(-1)
+        return "break"
 
     def row(self, iid: str) -> dict | None:
         return next((r for r in self.rows if r["iid"] == iid), None)
@@ -891,6 +937,7 @@ class DataTable(tk.Frame):
             self.selected = [iid]
             self._anchor_iid = iid
         self._paint_selection()
+        self.body.focus_set()
         if self.on_select:
             self.on_select()
 
@@ -1110,6 +1157,7 @@ class DepTree(tk.Frame):
         self._rows: list[dict] = []
         self._row_widgets: list[dict] = []
         self._hover_key: str | None = None
+        self._sel_key: str | None = None
         self._mode = "empty"
         self._current = ""
 
@@ -1153,6 +1201,8 @@ class DepTree(tk.Frame):
         self._inner_id = self.body.create_window((0, 0), window=self.inner, anchor="nw")
         self.body.pack(side="left", fill="both", expand=True)
         self.scroll.pack(side="right", fill="y")
+        self.configure(takefocus=1)
+        self.body.configure(takefocus=1)
 
         self.hint = tk.Label(
             self,
@@ -1170,6 +1220,11 @@ class DepTree(tk.Frame):
         self.inner.bind("<Configure>", lambda _e: self._sync_scroll())
         self._bind_wheel(self.body)
         self._bind_wheel(self.inner)
+        self.bind("<Down>", self._key_down)
+        self.bind("<Up>", self._key_up)
+        self.body.bind("<Down>", self._key_down)
+        self.body.bind("<Up>", self._key_up)
+        self.bind("<Enter>", lambda _e: self.body.focus_set())
         self.set_empty()
 
     def _action(self, master: tk.Misc, text: str, command: Callable) -> tk.Label:
@@ -1269,6 +1324,7 @@ class DepTree(tk.Frame):
         self._mode = "tree"
         self._tree = root
         self._current = name
+        self._sel_key = ""
         self._collapsed = self._default_collapsed(root)
         total = int(payload.get("total") or 0)
         repeats = int(payload.get("repeats") or 0)
@@ -1288,7 +1344,7 @@ class DepTree(tk.Frame):
         elif repeats:
             meta.append("Opakovaný balík je zložený, kým ho nerozbalíš.")
         self.meta_lbl.configure(text="   ·   ".join(meta))
-        self.hint.configure(text="Klikni na vetvu, ktorú chceš zložiť. Názov otvorí strom toho balíka.")
+        self.hint.configure(text="Šípky chodia po strome. Klik zloží vetvu, názov otvorí strom toho balíka.")
         self._show_actions(bool(total))
         self._rebuild()
 
@@ -1296,13 +1352,13 @@ class DepTree(tk.Frame):
         if not self._tree:
             return
         self._collapsed = self._keys_with_children(self._tree)
-        self._rebuild()
+        self._rebuild(keep_view=True)
 
     def expand_all(self) -> None:
         if not self._tree:
             return
         self._collapsed.clear()
-        self._rebuild()
+        self._rebuild(keep_view=True)
 
     def _default_collapsed(self, root: dict) -> set[str]:
         collapsed: set[str] = set()
@@ -1355,6 +1411,8 @@ class DepTree(tk.Frame):
         self._row_widgets = []
         self._rows = []
         self._hover_key = None
+        if self._mode != "tree":
+            self._sel_key = None
 
     def _plain_block(self, text: str) -> None:
         box = tk.Frame(self.inner, bg=SURFACE)
@@ -1424,13 +1482,30 @@ class DepTree(tk.Frame):
             total += 1 + self._count_desc(child)
         return total
 
-    def _rebuild(self) -> None:
+    def _rebuild(self, keep_view: bool = False) -> None:
+        selected = self._sel_key
+        scroll = self.body.yview()
         self._clear_rows()
         self._rows = self._visible_rows()
         for row in self._rows:
             self._make_row(row)
-        self.body.yview_moveto(0)
+        keys = [row["key"] for row in self._rows]
+        while selected and selected not in keys:
+            selected = selected.rsplit("/", 1)[0] if "/" in selected else ""
+        if selected in keys:
+            self._sel_key = selected
+        elif keys:
+            self._sel_key = keys[0]
+        else:
+            self._sel_key = None
+        self._paint_selection()
+        if keep_view and scroll:
+            self.body.yview_moveto(scroll[0])
+        else:
+            self.body.yview_moveto(0)
         self.after_idle(self._layout_names)
+        if self._sel_key is not None:
+            self.after_idle(lambda: self._see_key(self._sel_key or ""))
 
     def _make_row(self, row: dict) -> None:
         bg = SURFACE
@@ -1453,16 +1528,25 @@ class DepTree(tk.Frame):
             widget.bind("<Enter>", lambda _e, key=row["key"]: self._hover(key))
             widget.bind("<Leave>", lambda _e: self.after_idle(self._sync_hover))
             widget.bind("<Button-1>", lambda _e, item=row: self._click(item, pick=False))
+            widget.bind("<Down>", self._key_down)
+            widget.bind("<Up>", self._key_up)
             self._bind_wheel(widget)
         name.bind("<Enter>", lambda _e, key=row["key"]: self._hover(key))
         name.bind("<Leave>", lambda _e: self.after_idle(self._sync_hover))
         name.bind("<Button-1>", lambda _e, item=row: self._click(item, pick=True))
+        name.bind("<Down>", self._key_down)
+        name.bind("<Up>", self._key_up)
         self._bind_wheel(name)
         gutter.bind("<Configure>", lambda _e, item=widgets: self._draw_gutter(item))
 
     def _paint_row(self, widgets: dict, hover: bool) -> None:
         row = widgets["row"]
-        bg = ROW_HOVER if hover else SURFACE
+        if row["key"] == self._sel_key:
+            bg = SELECT
+        elif hover:
+            bg = ROW_HOVER
+        else:
+            bg = SURFACE
         fg = MUTED if row["repeat"] else INK
         if row["depth"] == 0:
             fg = ACCENT
@@ -1515,12 +1599,15 @@ class DepTree(tk.Frame):
             used = 16 + row["depth"] * self.STEP + 28 + badge_w + 18
             widgets["name"].configure(text=ellipsize(FONT_MONO, row["name"], max(40, width - used)))
 
+    def _paint_selection(self) -> None:
+        for widgets in self._row_widgets:
+            self._paint_row(widgets, hover=widgets["row"]["key"] == self._hover_key)
+
     def _hover(self, key: str | None) -> None:
         if key == self._hover_key:
             return
         self._hover_key = key
-        for widgets in self._row_widgets:
-            self._paint_row(widgets, hover=widgets["row"]["key"] == key)
+        self._paint_selection()
 
     def _sync_hover(self) -> None:
         try:
@@ -1545,6 +1632,9 @@ class DepTree(tk.Frame):
         self._hover(key)
 
     def _click(self, row: dict, pick: bool = False) -> None:
+        self._sel_key = row["key"]
+        self._paint_selection()
+        self.body.focus_set()
         if row["depth"] == 0:
             return
         if pick and self.on_pick and row["name"] != self._current:
@@ -1555,10 +1645,48 @@ class DepTree(tk.Frame):
                 self._collapsed.discard(row["key"])
             else:
                 self._collapsed.add(row["key"])
-            self._rebuild()
+            self._rebuild(keep_view=True)
             return
         if self.on_pick and row["name"] != self._current:
             self.on_pick(row["name"])
+
+    def focus_set(self) -> None:  # type: ignore[override]
+        self.body.focus_set()
+
+    def move_selection(self, delta: int) -> None:
+        if self._mode != "tree" or not self._rows:
+            return
+        keys = [row["key"] for row in self._rows]
+        if self._sel_key in keys:
+            index = keys.index(self._sel_key)
+            index = max(0, min(len(keys) - 1, index + delta))
+        else:
+            index = 0 if delta > 0 else len(keys) - 1
+        self._sel_key = keys[index]
+        self._paint_selection()
+        self._see_key(self._sel_key)
+
+    def _see_key(self, key: str) -> None:
+        index = next((i for i, row in enumerate(self._rows) if row["key"] == key), None)
+        if index is None:
+            return
+        self.update_idletasks()
+        row_y = index * self.ROW_H
+        total = max(self.inner.winfo_height(), 1)
+        view_top = self.body.canvasy(0)
+        view_h = max(self.body.winfo_height(), 1)
+        if row_y < view_top:
+            self.body.yview_moveto(row_y / total)
+        elif row_y + self.ROW_H > view_top + view_h:
+            self.body.yview_moveto(max(0.0, (row_y + self.ROW_H - view_h) / total))
+
+    def _key_down(self, _event=None):
+        self.move_selection(1)
+        return "break"
+
+    def _key_up(self, _event=None):
+        self.move_selection(-1)
+        return "break"
 
     def current_name(self) -> str:
         return self._current
