@@ -6,6 +6,8 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+from .control import CancelToken, ScanCancelled
+
 HOME = Path.home()
 
 LIBRARY_FOCUS = [
@@ -36,8 +38,15 @@ def format_bytes(n: int) -> str:
     return f"{n} B"
 
 
-def path_size(path: Path, max_files: int = 80_000, timeout: int = 18) -> int:
+def path_size(
+    path: Path,
+    max_files: int = 80_000,
+    timeout: int = 18,
+    cancel: CancelToken | None = None,
+) -> int:
     """Prefer `du` on macOS. On timeout return 0 instead of a slow walk."""
+    if cancel:
+        cancel.check()
     if not path.exists():
         return 0
     if path.is_file() or path.is_symlink():
@@ -47,18 +56,23 @@ def path_size(path: Path, max_files: int = 80_000, timeout: int = 18) -> int:
             return 0
 
     try:
-        out = subprocess.run(
-            ["du", "-sk", str(path)],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        if cancel:
+            out = cancel.run(["du", "-sk", str(path)], timeout=timeout)
+        else:
+            out = subprocess.run(
+                ["du", "-sk", str(path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
         line = (out.stdout or "").strip().splitlines()
         if line:
             kb = int(line[0].split()[0])
             return kb * 1024
         return 0
+    except ScanCancelled:
+        raise
     except subprocess.TimeoutExpired:
         return 0
     except (OSError, ValueError):
@@ -69,6 +83,8 @@ def path_size(path: Path, max_files: int = 80_000, timeout: int = 18) -> int:
     try:
         for root, dirs, files in os.walk(path, followlinks=False):
             dirs[:] = [d for d in dirs if d not in {".git"} and not d.startswith(".")]
+            if cancel and seen % 400 == 0:
+                cancel.check()
             for name in files:
                 seen += 1
                 if seen > max_files:
@@ -129,28 +145,42 @@ def list_children(root: Path, names: list[str] | None = None) -> list[dict]:
     return rows
 
 
-def size_rows(rows: list[dict], timeout: int = 20, workers: int = 4) -> list[dict]:
+def size_rows(
+    rows: list[dict],
+    timeout: int = 20,
+    workers: int = 4,
+    cancel: CancelToken | None = None,
+) -> list[dict]:
     sized = [dict(r) for r in rows]
 
     def _one(row: dict) -> dict:
+        if cancel:
+            cancel.check()
         p = Path(row["path"])
         if p.is_dir():
-            row["size"] = path_size(p, timeout=timeout)
+            row["size"] = path_size(p, timeout=timeout, cancel=cancel)
         row["pending"] = False
         return row
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [pool.submit(_one, r) for r in sized]
-        done = [f.result() for f in as_completed(futs)]
+        done = []
+        try:
+            for fut in as_completed(futs):
+                done.append(fut.result())
+        except ScanCancelled:
+            if cancel:
+                cancel.cancel()
+            raise
     done.sort(key=lambda r: r["size"], reverse=True)
     return done
 
 
-def scan_home_top(limit: int = 18) -> list[dict]:
+def scan_home_top(limit: int = 18, cancel: CancelToken | None = None) -> list[dict]:
     rows = list_children(HOME)
-    return size_rows(rows, timeout=22, workers=4)[:limit]
+    return size_rows(rows, timeout=22, workers=4, cancel=cancel)[:limit]
 
 
-def scan_library_top(limit: int = 16) -> list[dict]:
+def scan_library_top(limit: int = 16, cancel: CancelToken | None = None) -> list[dict]:
     rows = list_children(HOME / "Library", names=LIBRARY_FOCUS)
-    return size_rows(rows, timeout=22, workers=4)[:limit]
+    return size_rows(rows, timeout=22, workers=4, cancel=cancel)[:limit]

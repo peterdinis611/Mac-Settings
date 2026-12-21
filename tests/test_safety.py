@@ -17,6 +17,8 @@ class SafePathTests(unittest.TestCase):
         self.assertFalse(_is_safe_path(Path.home()))
         self.assertFalse(_is_safe_path(Path("/System")))
         self.assertFalse(_is_safe_path(Path("/tmp")))
+        self.assertFalse(_is_safe_path(Path.home() / "Documents"))
+        self.assertFalse(_is_safe_path(Path.home() / "Downloads"))
         for _label, path, _note in PROTECTED:
             self.assertFalse(_is_safe_path(Path(path)), path)
 

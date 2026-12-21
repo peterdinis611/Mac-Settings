@@ -9,8 +9,12 @@ from pathlib import Path
 from tkinter import BOTH, LEFT, RIGHT, X, Y, ttk
 import tkinter as tk
 
-from scan.classify import scan_deletable, scan_protected
+from scan.advice import advice_summary, brew_cleanup_estimate, old_xcode_archives
+from scan.classify import is_safe_path, nested_pairs, reclaim_size, scan_deletable, scan_protected
+from scan.control import CancelToken, ScanCancelled
 from scan.deps import brew_deps, scan_dependencies
+from scan.files import scan_large_files
+from scan.history import compare_snapshots, history_text, load_snapshot, save_snapshot, snapshot_from_scan
 from scan.trash import send_to_trash
 from scan.storage import (
     HOME,
@@ -68,8 +72,8 @@ NAV = (
 )
 PAGE_COPY = {
     "guide": ("Sprievodca", "Krátka prehliadka, ako sa v aplikácii pohybovať."),
-    "storage": ("Úložisko", "Kde mizne miesto na disku."),
-    "delete": ("Môžeš zmazať", "Cache a logy. Do Koša až po potvrdení."),
+        "storage": ("Úložisko", "Kde mizne miesto, vrátane veľkých súborov a zmeny od minula."),
+        "delete": ("Môžeš zmazať", "Cache a logy podľa aplikácie. Do Koša až po potvrdení."),
     "protect": ("Nesmieš zmazať", "Systém, heslá, pošta a knižnice."),
     "deps": ("Závislosti", "Homebrew, pip, npm a nainštalované aplikácie."),
 }
@@ -77,13 +81,13 @@ GUIDE_STEPS = (
     (
         "01",
         "Úložisko",
-        "Tu vidíš, koľko miesta je voľné, čo zaberá Home a ktoré priečinky v Library sú najťažšie. Dvojklik otvorí položku vo Finderi.",
+        "Tu vidíš voľné miesto, Home, Library a veľké súbory v Stiahnutých, na Plocha a v Dokumentoch. Po ďalšom skene je vidieť, čo narástlo. Dvojklik otvorí položku vo Finderi.",
         "storage",
     ),
     (
         "02",
         "Môžeš zmazať",
-        "Cache, logy a podobné veci, ktoré sa znova vytvoria. Nič sa nemaže samo. Vyberieš položky, potvrdíš a súbory idú do Koša.",
+        "Cache a logy sú rozpísané podľa aplikácie. Nič sa nemaže samo. Návrh brew cleanup a starých archívov je len odhad. Vyberieš položky, potvrdíš a súbory idú do Koša.",
         "delete",
     ),
     (
@@ -129,6 +133,10 @@ class MacSettingsApp:
         self._scan_phase = 0.0
         self._scan_t0 = 0.0
         self._scan_tick_on = False
+        self._scan_id = 0
+        self._cancel: CancelToken | None = None
+        self._active_table: DataTable | None = None
+        self._history_groups: dict[str, list[dict]] = {}
         self.page_key = "storage"
         self._dep_data = {"brew": [], "casks": [], "pip": [], "npm": [], "apps": []}
         self._dep_token = 0
@@ -205,6 +213,9 @@ class MacSettingsApp:
         self.side_free.pack(fill=X, pady=(0, 12))
         self.refresh_btn = PillButton(foot, "Obnoviť sken   ⌘R", self.refresh_all, kind="solid", height=40)
         self.refresh_btn.pack(fill=X)
+        self.cancel_btn = PillButton(foot, "Zrušiť sken", self.cancel_scan, kind="ghost", height=36)
+        self.cancel_btn.pack(fill=X, pady=(8, 0))
+        self.cancel_btn.pack_forget()
 
         main = tk.Frame(shell, bg=BG)
         main.pack(side=RIGHT, fill=BOTH, expand=True)
@@ -336,8 +347,22 @@ class MacSettingsApp:
         self.stat_reclaim = self._stat(grid, "Dá sa uvoľniť", "—", 3)
         self.bar_lbl = tk.Label(grid, text="", bg=SURFACE, fg=MUTED, font=FONT_SMALL, anchor="w")
         self.bar_lbl.grid(row=2, column=0, columnspan=4, sticky="w", pady=(16, 0))
+        self.history_lbl = tk.Label(grid, text="", bg=SURFACE, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left")
+        self.history_lbl.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        self.history_lbl.configure(wraplength=640)
 
         self.warn_box = Banner(f, "", tone="warn", on_close=self.warn_box_close)
+
+        views = tk.Frame(f, bg=BG)
+        views.pack(fill=X, pady=(12, 0))
+        self.storage_views = views
+        self.storage_view = "folders"
+        self.storage_tabs: dict[str, Chip] = {}
+        for key, label in (("folders", "Home a Library"), ("files", "Veľké súbory")):
+            chip = Chip(views, label, lambda k=key: self._set_storage_view(k))
+            chip.pack(side=LEFT, padx=(0, 6))
+            self.storage_tabs[key] = chip
+        self._paint_storage_tabs()
 
         split = tk.Frame(f, bg=BG)
         split.pack(fill=BOTH, expand=True, pady=(14, 0))
@@ -351,6 +376,7 @@ class MacSettingsApp:
             ("name", "kind", "size"),
             ("Názov", "Typ", "Veľkosť"),
             (5, 2, 2),
+            on_select=lambda: self._remember_table(self.home_tree),
             on_open=lambda iid: self._reveal_from(self.home_tree, iid),
         )
         self.home_tree.pack(fill=BOTH, expand=True)
@@ -365,13 +391,33 @@ class MacSettingsApp:
             ("name", "kind", "size"),
             ("Názov", "Typ", "Veľkosť"),
             (5, 2, 2),
+            on_select=lambda: self._remember_table(self.lib_tree),
             on_open=lambda iid: self._reveal_from(self.lib_tree, iid),
         )
         self.lib_tree.pack(fill=BOTH, expand=True)
 
+        self.files_panel = tk.Frame(f, bg=BG)
+        tk.Label(
+            self.files_panel,
+            text="VEĽKÉ SÚBORY  ·  STIAHNUTÉ, PLOCHA, DOKUMENTY",
+            bg=BG,
+            fg=MUTED,
+            font=FONT_TINY,
+            anchor="w",
+        ).pack(fill=X, pady=(0, 6))
+        self.files_tree = DataTable(
+            self.files_panel,
+            ("name", "kind", "size", "path"),
+            ("Názov", "Kde", "Veľkosť", "Cesta"),
+            (4, 2, 2, 5),
+            on_select=lambda: self._remember_table(self.files_tree),
+            on_open=lambda iid: self._reveal_from(self.files_tree, iid),
+        )
+        self.files_tree.pack(fill=BOTH, expand=True)
+
         tk.Label(
             f,
-            text="Dvojklik otvorí položku vo Finderi.   ⌘1–4 prepína stránky.",
+            text="Klik na hlavičku zoradí stĺpec. Šípky chodia po riadkoch. Dvojklik otvorí Finder.",
             bg=BG,
             fg=MUTED,
             font=FONT_TINY,
@@ -392,9 +438,12 @@ class MacSettingsApp:
         f = tk.Frame(self.body, bg=BG)
         Banner(
             f,
-            "Kliknutím označíš celú položku. Nič sa nepresunie, kým to v dialógu nepotvrdíš.",
+            "Cache a logy sú podľa aplikácie. Kliknutím označíš celú položku. Nič sa nepresunie, kým to v dialógu nepotvrdíš.",
             tone="safe",
-        ).pack(fill=X, pady=(0, 12))
+        ).pack(fill=X, pady=(0, 8))
+        self.advice_lbl = tk.Label(f, text="", bg=BG, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left")
+        self.advice_lbl.pack(fill=X, pady=(0, 8))
+        self.advice_lbl.configure(wraplength=860)
 
         tools = tk.Frame(f, bg=BG)
         tools.pack(fill=X, pady=(0, 10))
@@ -409,7 +458,7 @@ class MacSettingsApp:
             ("Položka", "Veľkosť", "Poznámka", "Cesta"),
             (3, 2, 4, 5),
             selectmode="extended",
-            on_select=self._sync_del_actions,
+            on_select=self._on_del_select,
             on_open=lambda iid: self._reveal_from(self.del_tree, iid),
         )
         self.del_tree.pack(fill=BOTH, expand=True)
@@ -435,6 +484,7 @@ class MacSettingsApp:
             ("label", "size", "note", "path"),
             ("Položka", "Veľkosť", "Prečo nie", "Cesta"),
             (3, 2, 4, 5),
+            on_select=lambda: self._remember_table(self.prot_tree),
             on_open=lambda iid: self._reveal_from(self.prot_tree, iid),
         )
         self.prot_tree.pack(fill=BOTH, expand=True)
@@ -510,8 +560,30 @@ class MacSettingsApp:
         for k, item in self.nav_btns.items():
             item.set_active(k == key)
         self.root.after_idle(self._refresh_visible_tables)
-        if key == "deps":
-            self.root.after_idle(self.dep_tree.focus_set)
+        table = self._page_table()
+        if table is not None:
+            self._active_table = table
+            self.root.after_idle(table.focus_set)
+
+    def _paint_storage_tabs(self) -> None:
+        for key, chip in self.storage_tabs.items():
+            chip.set_active(key == self.storage_view)
+
+    def _set_storage_view(self, key: str) -> None:
+        self.storage_view = key
+        self._paint_storage_tabs()
+        if key == "files":
+            self.storage_split.pack_forget()
+            self.files_panel.pack(fill=BOTH, expand=True, pady=(14, 0))
+            self._active_table = self.files_tree
+        else:
+            self.files_panel.pack_forget()
+            self.storage_split.pack(fill=BOTH, expand=True, pady=(14, 0))
+            self._active_table = self.home_tree
+        self.root.after_idle(self._refresh_visible_tables)
+
+    def _remember_table(self, table: DataTable) -> None:
+        self._active_table = table
 
     def refresh_all(self) -> None:
         if self._scanning:
@@ -520,9 +592,13 @@ class MacSettingsApp:
         if not self._keep_notice:
             self._clear_notice()
         self._scanning = True
+        self._scan_id += 1
+        self._cancel = CancelToken()
         self._scan_done = 0
         self._scan_t0 = time.monotonic()
+        self._history_groups = {}
         self.refresh_btn.configure(state="disabled", text="Skenujem")
+        self.cancel_btn.pack(fill=X, pady=(8, 0))
         self.status.set("Skenujem")
         self.status_chip.set_tone(ACCENT)
         self.status_chip.set_live(True)
@@ -534,14 +610,28 @@ class MacSettingsApp:
         for table in self._tables():
             table.set_scanning(True)
         self._start_scan_tick()
-        threading.Thread(target=self._scan_worker, daemon=True).start()
+        scan_id = self._scan_id
+        cancel = self._cancel
+        threading.Thread(target=self._scan_worker, args=(scan_id, cancel), daemon=True).start()
+
+    def cancel_scan(self) -> None:
+        if not self._scanning or self._cancel is None:
+            return
+        self._cancel.cancel()
+        self._scan_id += 1
+        self._pending_refresh = False
+        self._finish_scan_ui("Sken zrušený", ACCENT)
+        self.scan_hud.finish(False)
+        self.scan_hud.kicker.configure(text="SKEN ZRUŠENÝ", fg=ACCENT)
+        self.scan_hud.title.configure(text="Meranie bolo zrušené")
+        self.root.after(900, self._hide_scan_hud)
 
     def _tables(self) -> tuple[DataTable, ...]:
-        return (self.home_tree, self.lib_tree, self.del_tree, self.prot_tree, self.dep_tree)
+        return (self.home_tree, self.lib_tree, self.files_tree, self.del_tree, self.prot_tree, self.dep_tree)
 
     def _refresh_visible_tables(self) -> None:
         mapping = {
-            "storage": (self.home_tree, self.lib_tree),
+            "storage": (self.home_tree, self.lib_tree, self.files_tree),
             "delete": (self.del_tree,),
             "protect": (self.prot_tree,),
             "deps": (self.dep_tree,),
@@ -565,62 +655,93 @@ class MacSettingsApp:
         else:
             self._scan_tick_on = False
 
-    def _scan_worker(self) -> None:
+    def _emit(self, scan_id: int, kind: str, payload) -> None:
+        self.q.put(("scan", (scan_id, kind, payload)))
+
+    def _scan_worker(self, scan_id: int, cancel: CancelToken) -> None:
         try:
-            self.q.put(("stage", ("disk", "run", "Čítam kapacitu disku")))
-            self.q.put(("vol", volume_stats("/")))
-            self.q.put(("stage", ("disk", "done", "Čítam priečinky")))
-            self.q.put(("stage", ("list", "run", "Čítam priečinky")))
+            self._emit(scan_id, "stage", ("disk", "run", "Čítam kapacitu disku"))
+            cancel.check()
+            self._emit(scan_id, "vol", volume_stats("/"))
+            self._emit(scan_id, "stage", ("disk", "done", "Čítam priečinky"))
+            self._emit(scan_id, "stage", ("list", "run", "Čítam priečinky"))
             home = list_children(HOME)
             lib = list_children(HOME / "Library", names=LIBRARY_FOCUS)
-            self.q.put(("home", home))
-            self.q.put(("lib", lib))
-            self.q.put(("stage", ("list", "done", "Počítam veľkosti a väzby")))
-            for key in ("home", "lib", "del", "prot", "deps"):
-                self.q.put(("stage", (key, "run", "Počítam veľkosti a väzby")))
+            self._emit(scan_id, "home", home)
+            self._emit(scan_id, "lib", lib)
+            self._emit(scan_id, "stage", ("list", "done", "Počítam veľkosti a väzby"))
+            for key in ("home", "lib", "del", "files", "tips", "prot", "deps"):
+                self._emit(scan_id, "stage", (key, "run", "Počítam veľkosti a väzby"))
 
             def sized_home():
-                return size_rows(home, timeout=24, workers=4)[:18]
+                return size_rows(home, timeout=24, workers=4, cancel=cancel)[:18]
 
             def sized_lib():
-                return size_rows(lib, timeout=24, workers=4)
+                return size_rows(lib, timeout=24, workers=4, cancel=cancel)
+
+            def tips():
+                brew = brew_cleanup_estimate(cancel=cancel)
+                archives = old_xcode_archives(cancel=cancel)
+                return {"brew": brew, "archives": archives, "text": advice_summary(brew, archives)}
 
             jobs = {
                 "home": sized_home,
                 "lib": sized_lib,
-                "del": scan_deletable,
-                "prot": scan_protected,
+                "del": lambda: scan_deletable(cancel),
+                "files": lambda: scan_large_files(cancel=cancel),
+                "tips": tips,
+                "prot": lambda: scan_protected(cancel),
                 "deps": scan_dependencies,
             }
             labels = {
                 "home": "Home je zmeraný",
                 "lib": "Library je zmeraná",
                 "del": "Čistenie je zmapované",
+                "files": "Veľké súbory sú nájdené",
+                "tips": "Návrhy sú pripravené",
                 "prot": "Ochrana je skontrolovaná",
                 "deps": "Závislosti sú načítané",
             }
-            with ThreadPoolExecutor(max_workers=5) as pool:
+            with ThreadPoolExecutor(max_workers=6) as pool:
                 futs = {pool.submit(fn): key for key, fn in jobs.items()}
                 for fut in as_completed(futs):
+                    cancel.check()
                     key = futs[fut]
-                    self.q.put((key, fut.result()))
-                    self.q.put(("stage", (key, "done", labels[key])))
-                    self.q.put(("progress", None))
-            self.q.put(("done", None))
+                    self._emit(scan_id, key, fut.result())
+                    self._emit(scan_id, "stage", (key, "done", labels[key]))
+            cancel.check()
+            self._emit(scan_id, "done", None)
+        except ScanCancelled:
+            self._emit(scan_id, "cancelled", None)
         except Exception as exc:  # noqa: BLE001
-            self.q.put(("err", explain_scan_error(exc)))
+            if cancel.cancelled():
+                self._emit(scan_id, "cancelled", None)
+            else:
+                self._emit(scan_id, "err", explain_scan_error(exc))
 
     def _pump(self) -> None:
         try:
             while True:
                 kind, payload = self.q.get_nowait()
+                if kind == "scan":
+                    scan_id, kind, payload = payload
+                    if scan_id != self._scan_id:
+                        continue
                 if kind == "vol":
                     self._apply_vol(payload)
                 elif kind == "home":
+                    self._history_groups["home"] = payload
                     self._fill_size_tree(self.home_tree, payload)
                 elif kind == "lib":
+                    self._history_groups["lib"] = payload
                     self._fill_size_tree(self.lib_tree, payload)
+                elif kind == "files":
+                    self._history_groups["files"] = payload
+                    self._fill_file_tree(payload)
+                elif kind == "tips":
+                    self.advice_lbl.configure(text=payload.get("text") or "")
                 elif kind == "del":
+                    self._history_groups["del"] = payload
                     self._apply_del(payload)
                 elif kind == "prot":
                     self._apply_prot(payload)
@@ -636,44 +757,29 @@ class MacSettingsApp:
                     self.scan_hud.mark(key, state, label)
                     if state == "done":
                         self._scan_done = sum(1 for value in self.scan_hud.states.values() if value == "done")
-                    self.status.set(f"Skenujem {self._scan_done}/7")
-                    self.scanbar.set(max(0.04, self._scan_done / 7))
-                elif kind == "progress":
-                    pass
+                    total_stages = len(self.scan_hud.states)
+                    self.status.set(f"Skenujem {self._scan_done}/{total_stages}")
+                    self.scanbar.set(max(0.04, self._scan_done / total_stages))
                 elif kind == "done":
-                    self._scanning = False
-                    self.refresh_btn.configure(state="normal", text="Obnoviť sken   ⌘R")
+                    self._save_history()
                     if self._keep_notice and self.notice._tone == "danger":
-                        self.status.set("Pozri hlášku hore")
-                        self.status_chip.set_tone(CLAY)
+                        self._finish_scan_ui("Pozri hlášku hore", CLAY)
                     else:
-                        self.status.set("Sken hotový")
-                        self.status_chip.set_tone(SAFE)
-                    self.status_chip.set_live(False)
+                        self._finish_scan_ui("Sken hotový", SAFE)
                     self.scanbar.set(1)
-                    self.scanbar.set_scanning(False)
-                    self.meter.set_scanning(False)
-                    if self._vol:
-                        self.meter.set(self._vol["pct"])
                     self.scan_hud.finish(True)
-                    for table in self._tables():
-                        table.set_scanning(False)
                     self.root.after(1100, self._hide_scan_hud)
                     if self._pending_refresh:
                         self._pending_refresh = False
                         self.root.after(200, self.refresh_all)
+                elif kind == "cancelled":
+                    if self._scanning:
+                        self._finish_scan_ui("Sken zrušený", ACCENT)
+                        self.scan_hud.finish(False)
+                        self.root.after(900, self._hide_scan_hud)
                 elif kind == "err":
-                    self._scanning = False
-                    self.refresh_btn.configure(state="normal", text="Obnoviť sken   ⌘R")
-                    self.status.set("Sken zlyhal")
-                    self.status_chip.set_tone(CLAY)
-                    self.status_chip.set_live(False)
-                    self.scanbar.set(0)
-                    self.scanbar.set_scanning(False)
-                    self.meter.set_scanning(False)
+                    self._finish_scan_ui("Sken zlyhal", CLAY)
                     self.scan_hud.finish(False)
-                    for table in self._tables():
-                        table.set_scanning(False)
                     self.root.after(1400, self._hide_scan_hud)
                     self._show_notice(str(payload), tone="danger")
                     self._keep_notice = True
@@ -689,6 +795,34 @@ class MacSettingsApp:
         except queue.Empty:
             pass
         self.root.after(120, self._pump)
+
+    def _finish_scan_ui(self, status: str, tone: str) -> None:
+        self._scanning = False
+        self.refresh_btn.configure(state="normal", text="Obnoviť sken   ⌘R")
+        self.cancel_btn.pack_forget()
+        self.status.set(status)
+        self.status_chip.set_tone(tone)
+        self.status_chip.set_live(False)
+        self.scanbar.set_scanning(False)
+        self.meter.set_scanning(False)
+        if self._vol:
+            self.meter.set(self._vol["pct"])
+        if status != "Sken hotový":
+            self.scanbar.set(0)
+        for table in self._tables():
+            table.set_scanning(False)
+
+    def _save_history(self) -> None:
+        if not self._vol:
+            return
+        current = snapshot_from_scan(self._vol.get("free") or 0, self._history_groups)
+        previous = load_snapshot()
+        diff = compare_snapshots(previous, current)
+        self.history_lbl.configure(text=history_text(diff))
+        try:
+            save_snapshot(current)
+        except OSError:
+            self.history_lbl.configure(text=history_text(diff) + " Históriu sa nepodarilo uložiť.")
 
     def _hide_scan_hud(self) -> None:
         if not self._scanning:
@@ -730,9 +864,23 @@ class MacSettingsApp:
         self.side_free.configure(text=format_bytes(v["free"]))
         if v["pct"] >= 90:
             self.warn_box.set(f"Disk je takmer plný — voľné ostáva {format_bytes(v['free'])}.")
-            self.warn_box.pack(fill=X, pady=(10, 0), before=self.storage_split)
+            self.warn_box.pack(fill=X, pady=(10, 0), before=self.storage_views)
         else:
             self.warn_box.pack_forget()
+
+    def _fill_file_tree(self, rows: list[dict]) -> None:
+        data = []
+        for i, row in enumerate(rows):
+            data.append(
+                {
+                    "iid": row.get("path") or f"file-{i}",
+                    "values": (row.get("name"), row.get("kind"), format_bytes(row.get("size", 0)), row.get("path")),
+                    "path": row.get("path", ""),
+                    "size": row.get("size", 0),
+                    "selectable": True,
+                }
+            )
+        self.files_tree.set_rows(data, empty_text="Nenašiel som súbory nad 20 MB")
 
     def _fill_size_tree(self, table: DataTable, rows: list[dict]) -> None:
         data = []
@@ -753,7 +901,7 @@ class MacSettingsApp:
     def _apply_del(self, rows: list[dict]) -> None:
         self._delete_rows = rows
         self._filter_delete()
-        total = sum(r["size"] for r in rows)
+        total = reclaim_size(rows)
         self.stat_reclaim.configure(text=format_bytes(total) if rows else "—")
         if not self._keep_notice:
             self.del_total.configure(text=f"Spolu sa dá uvoľniť  {format_bytes(total)}")
@@ -777,9 +925,12 @@ class MacSettingsApp:
                     ),
                     "path": r["path"],
                     "size": r["size"],
-                    "selectable": Path(r["path"]).resolve() != TRASH.resolve(),
+                    "selectable": (not r.get("summary")) and Path(r["path"]).resolve() != TRASH.resolve(),
+                    "iid_key": r["path"] if not r.get("summary") else f"summary:{r['group']}",
                 }
             )
+        for item in data:
+            item["iid"] = item.pop("iid_key")
         self.del_tree.set_rows(data)
         self._sync_del_actions()
 
@@ -894,17 +1045,23 @@ class MacSettingsApp:
         self.del_tree.selection_remove()
         self._sync_del_actions()
 
+    def _on_del_select(self) -> None:
+        self._remember_table(self.del_tree)
+        self._sync_del_actions()
+
     def _sync_del_actions(self) -> None:
         sel = self._selected_delete_rows()
         if not sel:
             self.trash_btn.configure(state="disabled")
             if not self._keep_notice:
-                total = sum(r["size"] for r in self._delete_rows)
+                total = reclaim_size(self._delete_rows)
                 self.del_total.configure(text=f"Spolu sa dá uvoľniť  {format_bytes(total)}" if self._delete_rows else "")
             return
-        total = sum(r["size"] for r in sel)
+        total = reclaim_size(sel)
+        nested = nested_pairs([row["path"] for row in sel])
+        extra = "   ·   vnorené cesty som započítal raz" if nested else ""
         self.trash_btn.configure(state="normal")
-        self.del_total.configure(text=f"Vybrané  {len(sel)}   ·   {format_bytes(total)}")
+        self.del_total.configure(text=f"Vybrané  {len(sel)}   ·   {format_bytes(total)}{extra}")
 
     def _focus_filter(self, _evt=None):
         if self.page_key == "delete":
@@ -920,18 +1077,43 @@ class MacSettingsApp:
             widget = getattr(widget, "master", None)
         return False
 
+    def _filter_focused(self, focused: tk.Misc | None) -> bool:
+        fields = []
+        if hasattr(self, "del_filter"):
+            fields.append(self.del_filter.entry)
+        if hasattr(self, "dep_filter"):
+            fields.append(self.dep_filter.entry)
+        return focused in fields
+
+    def _page_table(self) -> DataTable | None:
+        if self.page_key == "storage":
+            if self.storage_view == "files":
+                return self.files_tree
+            if self._active_table in {self.home_tree, self.lib_tree}:
+                return self._active_table
+            return self.home_tree
+        if self.page_key == "delete":
+            return self.del_tree
+        if self.page_key == "protect":
+            return self.prot_tree
+        if self.page_key == "deps":
+            return self.dep_tree
+        return None
+
     def _on_arrow(self, event):
-        if self.page_key != "deps":
-            return
         focused = self.root.focus_get()
-        if focused == self.dep_filter.entry:
+        if self._filter_focused(focused):
             return
         delta = 1 if event.keysym == "Down" else -1
-        if self._focus_inside(focused, self.dep_view):
+        if self.page_key == "deps" and self._focus_inside(focused, self.dep_view):
             self.dep_view.move_selection(delta)
-        else:
-            self.dep_tree.move_selection(delta)
-            self.dep_tree.focus_set()
+            return "break"
+        table = self._page_table()
+        if table is None:
+            return
+        table.move_selection(delta)
+        table.focus_set()
+        self._active_table = table
         return "break"
 
     def _reveal_from(self, table: DataTable, iid: str) -> None:
@@ -1020,7 +1202,7 @@ class MacSettingsApp:
                 "Kôš som vynechal — vyprázdni ho vo Finderi. Ostatné vybrané položky pôjdu do Koša.",
                 tone="warn",
             )
-        total = sum(c["size"] for c in chosen)
+        total = reclaim_size(chosen)
         shown = chosen[:8]
         names = "\n".join(f"• {c['label']}  ({format_bytes(c['size'])})" for c in shown)
         extra = f"\n… a ďalšie {len(chosen) - 8}" if len(chosen) > 8 else ""
@@ -1137,7 +1319,14 @@ class MacSettingsApp:
 
     def _selected_delete_rows(self) -> list[dict]:
         wanted = set(self.del_tree.selection())
-        return [r for r in self._delete_rows if r["path"] in wanted]
+        chosen = []
+        for row in self._delete_rows:
+            if row.get("summary"):
+                continue
+            iid = row["path"]
+            if iid in wanted:
+                chosen.append(row)
+        return chosen
 
     def run(self) -> None:
         self.root.mainloop()
@@ -1154,8 +1343,4 @@ def _path_present(path: Path) -> bool:
 
 
 def _is_safe_path(path: Path) -> bool:
-    from scan.classify import DELETABLE
-
-    resolved = path.expanduser().resolve()
-    allowed = {Path(p).expanduser().resolve() for _, p, _ in DELETABLE}
-    return resolved in allowed
+    return is_safe_path(path)

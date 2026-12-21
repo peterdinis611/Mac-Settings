@@ -589,6 +589,8 @@ class DataTable(tk.Frame):
         self.empty_text = "Nič sa nenašlo"
         self.shimmer = 0.0
         self.scanning = False
+        self.sort_col: str | None = None
+        self.sort_desc = True
         self._row_widgets: dict[str, dict] = {}
 
         self.checkable = selectmode == "extended"
@@ -601,7 +603,16 @@ class DataTable(tk.Frame):
             self._head_check = tk.Label(self.head, text="", bg=SURFACE_2, fg=MUTED, font=FONT_TINY, width=3)
         for col, title in zip(self.columns, self.headings):
             anchor = self._anchor(col)
-            lbl = tk.Label(self.head, text=title.upper(), bg=SURFACE_2, fg=MUTED, font=FONT_TINY, anchor=anchor)
+            lbl = tk.Label(
+                self.head,
+                text=title.upper(),
+                bg=SURFACE_2,
+                fg=MUTED,
+                font=FONT_TINY,
+                anchor=anchor,
+                cursor="hand2",
+            )
+            lbl.bind("<Button-1>", lambda _e, key=col: self.sort_by(key))
             self._head_labels.append(lbl)
 
         body_row = tk.Frame(self, bg=SURFACE)
@@ -652,10 +663,58 @@ class DataTable(tk.Frame):
     def tick(self, phase: float) -> None:
         return
 
+    def sort_by(self, col: str) -> None:
+        if col not in self.columns:
+            return
+        if self.sort_col == col:
+            self.sort_desc = not self.sort_desc
+        else:
+            self.sort_col = col
+            self.sort_desc = col == "size"
+        self._apply_sort()
+        self._paint_headings()
+        self._rebuild_rows()
+        if self.selected:
+            self.see(self.selected[0])
+
+    def _apply_sort(self) -> None:
+        if not self.sort_col:
+            return
+        index = self.columns.index(self.sort_col)
+
+        def key(row: dict):
+            if self.sort_col == "size":
+                pending = 1 if row.get("pending") else 0
+                return (pending, int(row.get("size") or 0))
+            values = row.get("values") or ()
+            value = values[index] if index < len(values) else ""
+            return str(value).lower()
+
+        self.rows = sorted(self.rows, key=key, reverse=self.sort_desc)
+        if self.sort_col == "size":
+            # Pending rows stay at the bottom in both directions.
+            ready = [row for row in self.rows if not row.get("pending")]
+            waiting = [row for row in self.rows if row.get("pending")]
+            self.rows = ready + waiting
+
+    def _paint_headings(self) -> None:
+        for col, title, lbl in zip(self.columns, self.headings, self._head_labels):
+            mark = ""
+            if self.sort_col == col:
+                mark = " ↓" if self.sort_desc else " ↑"
+            lbl.configure(text=title.upper() + mark, fg=ACCENT if self.sort_col == col else MUTED)
+
     def set_rows(self, rows: list[dict], empty_text: str = "Nič sa nenašlo") -> None:
-        same = [r["iid"] for r in self.rows] == [r["iid"] for r in rows] and bool(self._row_widgets)
+        ordered = list(rows)
+        if self.sort_col:
+            previous = self.rows
+            self.rows = ordered
+            self._apply_sort()
+            ordered = self.rows
+            self.rows = previous
+        same = [r["iid"] for r in self.rows] == [r["iid"] for r in ordered] and bool(self._row_widgets)
         scroll = self.body.yview()
-        self.rows = rows
+        self.rows = ordered
         self.empty_text = empty_text
         keep = [iid for iid in self.selected if any(r["iid"] == iid for r in rows)]
         self.selected = keep
@@ -1026,6 +1085,8 @@ SCAN_STAGES = (
     ("home", "Home"),
     ("lib", "Library"),
     ("del", "Čistenie"),
+    ("files", "Súbory"),
+    ("tips", "Návrhy"),
     ("prot", "Ochrana"),
     ("deps", "Závislosti"),
 )

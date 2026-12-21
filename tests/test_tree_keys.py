@@ -72,6 +72,19 @@ class TreeArrowTests(unittest.TestCase):
         self.assertEqual(table.selection(), ["b"])
         self.assertEqual(seen[-1], "b")
 
+    def test_header_sort_orders_by_size(self) -> None:
+        table = DataTable(self.root, ("name", "size"), ("Názov", "Veľkosť"), (1, 1))
+        table.set_rows(
+            [
+                {"iid": "small", "values": ("a", "1 B"), "size": 1, "selectable": True},
+                {"iid": "big", "values": ("b", "9 B"), "size": 9, "selectable": True},
+            ]
+        )
+        table.sort_by("size")
+        self.assertEqual([row["iid"] for row in table.rows], ["big", "small"])
+        table.sort_by("size")
+        self.assertEqual([row["iid"] for row in table.rows], ["small", "big"])
+
 
 if __name__ == "__main__":
     unittest.main()

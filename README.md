@@ -5,8 +5,8 @@ Lokálny Tkinter prehliadač úložiska na macOS. Ukáže, kde mizne miesto, čo
 ## Čo vie
 
 - **Sprievodca** — krátka prehliadka sekcií a skratiek
-- **Úložisko** — voľné / obsadené miesto a najväčšie priečinky v Home a Library
-- **Môžeš zmazať** — cache, logy, DerivedData, npm/pip cache
+- **Úložisko** — voľné / obsadené miesto, Home, Library, veľké súbory a zmena od minulého skenu
+- **Môžeš zmazať** — cache a logy podľa aplikácie, DerivedData, npm cache a návrh `brew cleanup`
 - **Nesmieš zmazať** — systém, kľúčenky, Mail, Fotky, Predvoľby
 - **Závislosti** — Homebrew, pip, npm, nainštalované aplikácie a skladací strom závislostí
 
@@ -39,7 +39,8 @@ Ak `python3` nemá Tk, použi plnú cestu:
 | `⌘F` | filter |
 | `⌘0` | Sprievodca |
 | `⌘1` … `⌘4` | Úložisko, Môžeš zmazať, Nesmieš zmazať, Závislosti |
-| `↑` `↓` | v Závislostiach ďalší balík, v strome ďalšia vetva |
+| `↑` `↓` | ďalší riadok v tabuľke, v strome závislostí ďalšia vetva |
+| klik na hlavičku | zoradí stĺpec |
 | dvojklik | otvorí položku vo Finderi |
 
 ## Mazanie
@@ -49,6 +50,8 @@ Aplikácia **nemaže natvrdo**. Presúva len cesty zo zoznamu bezpečných cache
 - Súbory idú do Koša. Miesto na disku sa uvoľní až po vyprázdnení Koša vo Finderi.
 - `Library/Caches`, `Library/Logs` a Safari cache macOS nenechá zmazať ako celok, preto sa do Koša presúva ich obsah.
 - Kôš aplikácia nevyprázdňuje.
+- Veľké súbory v Stiahnutých, na Plocha a v Dokumentoch aplikácia len ukáže. Do Koša ich neposiela.
+- `brew cleanup -n` a staré Xcode archívy sú len odhad. Aplikácia ich sama nemaže.
 - Stránka **Nesmieš zmazať** je len na kontrolu.
 
 ## Testy
@@ -63,7 +66,7 @@ python3 -m unittest discover -s tests -v
 
 ```
 app.py
-scan/     storage · classify · deps · trash
+scan/     storage · classify · breakdown · files · advice · history · deps · trash · control
 ui/       theme · widgets · window · errors · fonts
 tests/    unit testy
 ```
