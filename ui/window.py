@@ -124,6 +124,7 @@ class MacSettingsApp:
         self._scanning = False
         self._pending_refresh = False
         self._keep_notice = False
+        self._notice_after: str | None = None
         self._scan_done = 0
         self._scan_phase = 0.0
         self._scan_t0 = 0.0
@@ -696,11 +697,23 @@ class MacSettingsApp:
             self._refresh_visible_tables()
 
     def _show_notice(self, text: str, tone: str = "danger") -> None:
+        self._cancel_notice_timer()
         self.notice.set_tone(tone)
         self.notice.set(text)
         self.notice.pack(fill=X, padx=32, pady=(8, 0), before=self.body)
+        if tone == "safe":
+            self._notice_after = self.root.after(4000, self._clear_notice)
+
+    def _cancel_notice_timer(self) -> None:
+        if self._notice_after is not None:
+            try:
+                self.root.after_cancel(self._notice_after)
+            except tk.TclError:
+                pass
+            self._notice_after = None
 
     def _clear_notice(self) -> None:
+        self._cancel_notice_timer()
         self._keep_notice = False
         self.notice.pack_forget()
 
