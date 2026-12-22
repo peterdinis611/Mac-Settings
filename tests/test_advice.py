@@ -48,6 +48,10 @@ Would remove: /opt/homebrew/Cellar/wget/1.0 (4.0MB)
         self.assertIn("brew cleanup", text)
         self.assertIn("archívy", text)
 
+    def test_empty_archives_are_named(self) -> None:
+        text = advice_summary({"ok": True, "bytes": 0, "count": 0}, {"ok": True, "count": 0, "bytes": 0})
+        self.assertIn("Žiadne staré Xcode archívy", text)
+
 
 if __name__ == "__main__":
     unittest.main()

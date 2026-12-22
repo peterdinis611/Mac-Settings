@@ -30,6 +30,7 @@ from ui.theme import (
     CLAY,
     FONT_BRAND,
     FONT_HERO,
+    FONT_MONO,
     FONT_NUM,
     FONT_SMALL,
     FONT_TINY,
@@ -81,7 +82,7 @@ GUIDE_STEPS = (
     (
         "01",
         "Úložisko",
-        "Tu vidíš voľné miesto, Home, Library a veľké súbory v Stiahnutých, na Plocha a v Dokumentoch. Po ďalšom skene je vidieť, čo narástlo. Dvojklik otvorí položku vo Finderi.",
+        "Tu vidíš voľné miesto, Home, Library a veľké súbory v Stiahnutých, na Plochu a v Dokumentoch. Po ďalšom skene je vidieť, čo narástlo. Dvojklik otvorí položku vo Finderi.",
         "storage",
     ),
     (
@@ -137,6 +138,11 @@ class MacSettingsApp:
         self._cancel: CancelToken | None = None
         self._active_table: DataTable | None = None
         self._history_groups: dict[str, list[dict]] = {}
+        self._home_rows: list[dict] = []
+        self._lib_rows: list[dict] = []
+        self._file_rows: list[dict] = []
+        self._prot_rows: list[dict] = []
+        self._file_place = "all"
         self.page_key = "storage"
         self._dep_data = {"brew": [], "casks": [], "pip": [], "npm": [], "apps": []}
         self._dep_token = 0
@@ -234,7 +240,7 @@ class MacSettingsApp:
         self.status_chip = StatusPill(head, self.status)
         self.status_chip.pack(side=RIGHT, pady=(10, 0))
 
-        self.scan_hud = ScanHUD(main)
+        self.scan_hud = ScanHUD(main, on_cancel=self.cancel_scan)
         self.notice = Banner(main, "", tone="danger", on_close=self._clear_notice)
 
         body = tk.Frame(main, bg=BG)
@@ -257,6 +263,8 @@ class MacSettingsApp:
         self.root.bind("<Command-f>", self._focus_filter)
         self.root.bind("<Down>", self._on_arrow)
         self.root.bind("<Up>", self._on_arrow)
+        self.root.bind("<space>", self._on_space)
+        self.root.bind("<Return>", self._on_return)
 
     def _card(self, parent: tk.Misc) -> tk.Frame:
         card = tk.Frame(parent, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
@@ -315,7 +323,7 @@ class MacSettingsApp:
         foot.pack(fill=X, pady=(8, 0))
         tk.Label(
             foot,
-            text="⌘0 sprievodca    ⌘1–4 sekcie    ⌘R nový sken    ⌘F filter    dvojklik = Finder",
+            text="⌘0 sprievodca    ⌘1–4 sekcie    ⌘R nový sken    ⌘F filter    medzerník označí    Enter = Finder",
             bg=BG,
             fg=MUTED,
             font=FONT_TINY,
@@ -333,25 +341,23 @@ class MacSettingsApp:
         hero.pack(fill=X, pady=(0, 8))
         ring_card = self._card(hero)
         ring_card.pack(side=LEFT, padx=(0, 14))
-        self.meter = DiskRing(ring_card, size=176)
+        self.meter = DiskRing(ring_card, size=132)
         self.meter.configure(bg=SURFACE)
-        self.meter.pack(padx=10, pady=10)
+        self.meter.pack(padx=8, pady=8)
 
         stats = self._card(hero)
         stats.pack(side=LEFT, fill=BOTH, expand=True)
         grid = tk.Frame(stats, bg=SURFACE)
-        grid.pack(fill=BOTH, expand=True, padx=22, pady=18)
+        grid.pack(fill=BOTH, expand=True, padx=18, pady=12)
         self.stat_free = self._stat(grid, "Voľné", "—", 0, hero=True)
         self.stat_used = self._stat(grid, "Obsadené", "—", 1)
         self.stat_total = self._stat(grid, "Kapacita", "—", 2)
         self.stat_reclaim = self._stat(grid, "Dá sa uvoľniť", "—", 3)
         self.bar_lbl = tk.Label(grid, text="", bg=SURFACE, fg=MUTED, font=FONT_SMALL, anchor="w")
-        self.bar_lbl.grid(row=2, column=0, columnspan=4, sticky="w", pady=(16, 0))
-        self.history_lbl = tk.Label(grid, text="", bg=SURFACE, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left")
-        self.history_lbl.grid(row=3, column=0, columnspan=4, sticky="ew", pady=(8, 0))
-        self.history_lbl.configure(wraplength=640)
+        self.bar_lbl.grid(row=2, column=0, columnspan=4, sticky="w", pady=(10, 0))
 
         self.warn_box = Banner(f, "", tone="warn", on_close=self.warn_box_close)
+        self.history_strip = Banner(f, "", tone="safe", on_close=self._hide_history)
 
         views = tk.Frame(f, bg=BG)
         views.pack(fill=X, pady=(12, 0))
@@ -363,6 +369,8 @@ class MacSettingsApp:
             chip.pack(side=LEFT, padx=(0, 6))
             self.storage_tabs[key] = chip
         self._paint_storage_tabs()
+        self.storage_filter = SearchField(views, self._filter_storage, placeholder="Filtrovať úložisko…")
+        self.storage_filter.pack(side=RIGHT, fill=X, expand=True, padx=(12, 0))
 
         split = tk.Frame(f, bg=BG)
         split.pack(fill=BOTH, expand=True, pady=(14, 0))
@@ -397,19 +405,29 @@ class MacSettingsApp:
         self.lib_tree.pack(fill=BOTH, expand=True)
 
         self.files_panel = tk.Frame(f, bg=BG)
+        file_head = tk.Frame(self.files_panel, bg=BG)
+        file_head.pack(fill=X, pady=(0, 6))
         tk.Label(
-            self.files_panel,
-            text="VEĽKÉ SÚBORY  ·  STIAHNUTÉ, PLOCHA, DOKUMENTY",
+            file_head,
+            text="VEĽKÉ SÚBORY",
             bg=BG,
             fg=MUTED,
             font=FONT_TINY,
             anchor="w",
-        ).pack(fill=X, pady=(0, 6))
+        ).pack(side=LEFT)
+        self.file_place_tabs: dict[str, Chip] = {}
+        places = tk.Frame(file_head, bg=BG)
+        places.pack(side=RIGHT)
+        for key, label in (("all", "Všetko"), ("Downloads", "Stiahnuté"), ("Plocha", "Plocha"), ("Dokumenty", "Dokumenty")):
+            chip = Chip(places, label, lambda k=key: self._set_file_place(k))
+            chip.pack(side=LEFT, padx=(6, 0))
+            self.file_place_tabs[key] = chip
+        self._paint_file_places()
         self.files_tree = DataTable(
             self.files_panel,
-            ("name", "kind", "size", "path"),
-            ("Názov", "Kde", "Veľkosť", "Cesta"),
-            (4, 2, 2, 5),
+            ("name", "kind", "size"),
+            ("Názov", "Kde", "Veľkosť"),
+            (5, 2, 2),
             on_select=lambda: self._remember_table(self.files_tree),
             on_open=lambda iid: self._reveal_from(self.files_tree, iid),
         )
@@ -417,7 +435,7 @@ class MacSettingsApp:
 
         tk.Label(
             f,
-            text="Klik na hlavičku zoradí stĺpec. Šípky chodia po riadkoch. Dvojklik otvorí Finder.",
+            text="Klik na hlavičku zoradí stĺpec. Šípky chodia po riadkoch. Medzerník označí, Enter otvorí Finder.",
             bg=BG,
             fg=MUTED,
             font=FONT_TINY,
@@ -441,9 +459,7 @@ class MacSettingsApp:
             "Cache a logy sú podľa aplikácie. Kliknutím označíš celú položku. Nič sa nepresunie, kým to v dialógu nepotvrdíš.",
             tone="safe",
         ).pack(fill=X, pady=(0, 8))
-        self.advice_lbl = tk.Label(f, text="", bg=BG, fg=MUTED, font=FONT_SMALL, anchor="w", justify="left")
-        self.advice_lbl.pack(fill=X, pady=(0, 8))
-        self.advice_lbl.configure(wraplength=860)
+        self.advice_strip = Banner(f, "", tone="warn", on_close=self._hide_advice)
 
         tools = tk.Frame(f, bg=BG)
         tools.pack(fill=X, pady=(0, 10))
@@ -454,14 +470,16 @@ class MacSettingsApp:
 
         self.del_tree = DataTable(
             f,
-            ("label", "size", "note", "path"),
-            ("Položka", "Veľkosť", "Poznámka", "Cesta"),
-            (3, 2, 4, 5),
+            ("label", "kind", "size"),
+            ("Položka", "Typ", "Veľkosť"),
+            (6, 2, 2),
             selectmode="extended",
             on_select=self._on_del_select,
             on_open=lambda iid: self._reveal_from(self.del_tree, iid),
         )
         self.del_tree.pack(fill=BOTH, expand=True)
+        self.del_path = tk.Label(f, text="", bg=BG, fg=MUTED, font=FONT_MONO, anchor="w")
+        self.del_path.pack(fill=X, pady=(8, 0))
 
         row = tk.Frame(f, bg=BG)
         row.pack(fill=X, pady=(12, 0))
@@ -479,6 +497,8 @@ class MacSettingsApp:
             "Tieto cesty nesahej. Zmazanie rozbije systém, prihlásenie, poštu alebo heslá.",
             tone="danger",
         ).pack(fill=X, pady=(0, 12))
+        self.prot_filter = SearchField(f, self._filter_protect, placeholder="Filtrovať ochranu…")
+        self.prot_filter.pack(fill=X, pady=(0, 10))
         self.prot_tree = DataTable(
             f,
             ("label", "size", "note", "path"),
@@ -576,6 +596,7 @@ class MacSettingsApp:
             self.storage_split.pack_forget()
             self.files_panel.pack(fill=BOTH, expand=True, pady=(14, 0))
             self._active_table = self.files_tree
+            self._filter_storage()
         else:
             self.files_panel.pack_forget()
             self.storage_split.pack(fill=BOTH, expand=True, pady=(14, 0))
@@ -731,20 +752,24 @@ class MacSettingsApp:
                     self._apply_vol(payload)
                 elif kind == "home":
                     self._history_groups["home"] = payload
-                    self._fill_size_tree(self.home_tree, payload)
+                    self._home_rows = payload
+                    self._filter_storage()
                 elif kind == "lib":
                     self._history_groups["lib"] = payload
-                    self._fill_size_tree(self.lib_tree, payload)
+                    self._lib_rows = payload
+                    self._filter_storage()
                 elif kind == "files":
                     self._history_groups["files"] = payload
-                    self._fill_file_tree(payload)
+                    self._file_rows = payload
+                    self._filter_storage()
                 elif kind == "tips":
-                    self.advice_lbl.configure(text=payload.get("text") or "")
+                    self._show_advice(payload.get("text") or "")
                 elif kind == "del":
                     self._history_groups["del"] = payload
                     self._apply_del(payload)
                 elif kind == "prot":
-                    self._apply_prot(payload)
+                    self._prot_rows = payload
+                    self._filter_protect()
                 elif kind == "deps":
                     self._dep_data = payload
                     c = payload["counts"]
@@ -818,11 +843,12 @@ class MacSettingsApp:
         current = snapshot_from_scan(self._vol.get("free") or 0, self._history_groups)
         previous = load_snapshot()
         diff = compare_snapshots(previous, current)
-        self.history_lbl.configure(text=history_text(diff))
+        text = history_text(diff)
         try:
             save_snapshot(current)
         except OSError:
-            self.history_lbl.configure(text=history_text(diff) + " Históriu sa nepodarilo uložiť.")
+            text += " Históriu sa nepodarilo uložiť."
+        self._show_history(text)
 
     def _hide_scan_hud(self) -> None:
         if not self._scanning:
@@ -854,6 +880,61 @@ class MacSettingsApp:
     def warn_box_close(self) -> None:
         self.warn_box.pack_forget()
 
+    def _show_history(self, text: str) -> None:
+        self.history_strip.set(text)
+        self.history_strip.pack(fill=X, pady=(8, 0), before=self.storage_views)
+
+    def _hide_history(self) -> None:
+        self.history_strip.pack_forget()
+
+    def _show_advice(self, text: str) -> None:
+        if not text:
+            self.advice_strip.pack_forget()
+            return
+        self.advice_strip.set(text)
+        self.advice_strip.pack(fill=X, pady=(0, 8), before=self.del_filter.master)
+
+    def _hide_advice(self) -> None:
+        self.advice_strip.pack_forget()
+
+    def _paint_file_places(self) -> None:
+        for key, chip in self.file_place_tabs.items():
+            chip.set_active(key == self._file_place)
+
+    def _set_file_place(self, key: str) -> None:
+        self._file_place = key
+        self._paint_file_places()
+        self._filter_storage()
+
+    def _matches(self, query: str, *parts: object) -> bool:
+        if not query:
+            return True
+        blob = " ".join(str(part) for part in parts).lower()
+        return query in blob
+
+    def _filter_storage(self) -> None:
+        query = (self.storage_filter.get() or "").strip().lower()
+        home = [row for row in self._home_rows if self._matches(query, row.get("name"), row.get("kind"), row.get("path"))]
+        lib = [row for row in self._lib_rows if self._matches(query, row.get("name"), row.get("kind"), row.get("path"))]
+        files = []
+        for row in self._file_rows:
+            if self._file_place != "all" and row.get("kind") != self._file_place:
+                continue
+            if self._matches(query, row.get("name"), row.get("kind"), row.get("path")):
+                files.append(row)
+        self._fill_size_tree(self.home_tree, home)
+        self._fill_size_tree(self.lib_tree, lib)
+        self._fill_file_tree(files)
+
+    def _filter_protect(self) -> None:
+        query = (self.prot_filter.get() or "").strip().lower()
+        rows = [
+            row
+            for row in self._prot_rows
+            if self._matches(query, row.get("label"), row.get("note"), row.get("path"))
+        ]
+        self._apply_prot(rows)
+
     def _apply_vol(self, v: dict) -> None:
         self._vol = v
         self.stat_used.configure(text=format_bytes(v["used"]))
@@ -874,13 +955,16 @@ class MacSettingsApp:
             data.append(
                 {
                     "iid": row.get("path") or f"file-{i}",
-                    "values": (row.get("name"), row.get("kind"), format_bytes(row.get("size", 0)), row.get("path")),
+                    "values": (row.get("name"), row.get("kind"), format_bytes(row.get("size", 0))),
                     "path": row.get("path", ""),
                     "size": row.get("size", 0),
                     "selectable": True,
                 }
             )
-        self.files_tree.set_rows(data, empty_text="Nenašiel som súbory nad 20 MB")
+        empty = "Nenašiel som súbory nad 20 MB"
+        if self._file_place != "all":
+            empty = f"V tejto časti nie je súbor nad 20 MB"
+        self.files_tree.set_rows(data, empty_text=empty)
 
     def _fill_size_tree(self, table: DataTable, rows: list[dict]) -> None:
         data = []
@@ -914,24 +998,38 @@ class MacSettingsApp:
             blob = f"{r['label']} {r['note']} {r['path']}".lower()
             if q and q not in blob:
                 continue
+            trash = Path(r["path"]).resolve() == TRASH.resolve()
+            summary = bool(r.get("summary"))
+            if summary:
+                kind = "súčet"
+                tone = "summary"
+            elif trash:
+                kind = "kôš"
+                tone = "locked"
+            elif r.get("group") == "log" or "/Library/Logs/" in r["path"]:
+                kind = "log"
+                tone = ""
+            else:
+                kind = "cache"
+                tone = ""
             data.append(
                 {
                     "iid": r["path"],
                     "values": (
                         r["label"],
+                        kind,
                         format_bytes(r["size"]) if r.get("pending") is not True else "…",
-                        r["note"],
-                        r["path"],
                     ),
                     "path": r["path"],
                     "size": r["size"],
-                    "selectable": (not r.get("summary")) and Path(r["path"]).resolve() != TRASH.resolve(),
-                    "iid_key": r["path"] if not r.get("summary") else f"summary:{r['group']}",
+                    "selectable": (not summary) and not trash,
+                    "tone": tone,
+                    "iid_key": r["path"] if not summary else f"summary:{r['group']}",
                 }
             )
         for item in data:
             item["iid"] = item.pop("iid_key")
-        self.del_tree.set_rows(data)
+        self.del_tree.set_rows(data, empty_text="Nič na čistenie sa nenašlo")
         self._sync_del_actions()
 
     def _apply_prot(self, rows: list[dict]) -> None:
@@ -950,6 +1048,7 @@ class MacSettingsApp:
                     "path": r["path"],
                     "size": 0 if r.get("skip_size") or not r["exists"] else r.get("size", 0),
                     "selectable": True,
+                    "tone": "system" if r.get("skip_size") else "",
                 }
             )
         self.prot_tree.set_rows(data, empty_text="Žiadne chránené cesty")
@@ -1053,6 +1152,7 @@ class MacSettingsApp:
         sel = self._selected_delete_rows()
         if not sel:
             self.trash_btn.configure(state="disabled")
+            self.del_path.configure(text="Cesta sa ukáže po výbere. Pri prejdení myšou ju ukáže aj tooltip.")
             if not self._keep_notice:
                 total = reclaim_size(self._delete_rows)
                 self.del_total.configure(text=f"Spolu sa dá uvoľniť  {format_bytes(total)}" if self._delete_rows else "")
@@ -1062,10 +1162,18 @@ class MacSettingsApp:
         extra = "   ·   vnorené cesty som započítal raz" if nested else ""
         self.trash_btn.configure(state="normal")
         self.del_total.configure(text=f"Vybrané  {len(sel)}   ·   {format_bytes(total)}{extra}")
+        if len(sel) == 1:
+            self.del_path.configure(text=sel[0]["path"])
+        else:
+            self.del_path.configure(text=f"{len(sel)} ciest. Posledná: {sel[-1]['path']}")
 
     def _focus_filter(self, _evt=None):
-        if self.page_key == "delete":
+        if self.page_key == "storage":
+            self.storage_filter.focus_set()
+        elif self.page_key == "delete":
             self.del_filter.focus_set()
+        elif self.page_key == "protect":
+            self.prot_filter.focus_set()
         elif self.page_key == "deps":
             self.dep_filter.focus_set()
         return "break"
@@ -1079,10 +1187,10 @@ class MacSettingsApp:
 
     def _filter_focused(self, focused: tk.Misc | None) -> bool:
         fields = []
-        if hasattr(self, "del_filter"):
-            fields.append(self.del_filter.entry)
-        if hasattr(self, "dep_filter"):
-            fields.append(self.dep_filter.entry)
+        for name in ("storage_filter", "del_filter", "prot_filter", "dep_filter"):
+            field = getattr(self, name, None)
+            if field is not None:
+                fields.append(field.entry)
         return focused in fields
 
     def _page_table(self) -> DataTable | None:
@@ -1114,6 +1222,25 @@ class MacSettingsApp:
         table.move_selection(delta)
         table.focus_set()
         self._active_table = table
+        return "break"
+
+    def _on_space(self, _event=None):
+        if self._filter_focused(self.root.focus_get()):
+            return
+        table = self._page_table()
+        if table is None:
+            return
+        table.toggle_current()
+        table.focus_set()
+        return "break"
+
+    def _on_return(self, _event=None):
+        if self._filter_focused(self.root.focus_get()):
+            return
+        table = self._page_table()
+        if table is None:
+            return
+        table.open_current()
         return "break"
 
     def _reveal_from(self, table: DataTable, iid: str) -> None:
@@ -1203,14 +1330,12 @@ class MacSettingsApp:
                 tone="warn",
             )
         total = reclaim_size(chosen)
-        shown = chosen[:8]
-        names = "\n".join(f"• {c['label']}  ({format_bytes(c['size'])})" for c in shown)
-        extra = f"\n… a ďalšie {len(chosen) - 8}" if len(chosen) > 8 else ""
+        names = "\n".join(f"• {c['label']}  ({format_bytes(c['size'])})" for c in chosen)
         body = (
             f"Naozaj chceš presunúť {len(chosen)} položiek do Koša?\n"
             f"Spolu {format_bytes(total)}. Súbory ostanú v Koši, kým ho nevyprázdniš.\n"
             f"Presun do Koša miesto na disku neuvoľní.\n\n"
-            f"{names}{extra}"
+            f"{names}"
         )
         if not confirm_action(self.root, "Naozaj to chceš spraviť?", body, "Áno, do Koša"):
             return

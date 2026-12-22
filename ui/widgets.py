@@ -592,6 +592,8 @@ class DataTable(tk.Frame):
         self.sort_col: str | None = None
         self.sort_desc = True
         self._row_widgets: dict[str, dict] = {}
+        self._tip: tk.Toplevel | None = None
+        self._tip_after: str | None = None
 
         self.checkable = selectmode == "extended"
         self.head = tk.Frame(self, bg=SURFACE_2, height=self.HEAD_H)
@@ -635,8 +637,12 @@ class DataTable(tk.Frame):
         self._bind_wheel(self.inner)
         self.bind("<Down>", self._key_down)
         self.bind("<Up>", self._key_up)
+        self.bind("<space>", self._key_space)
+        self.bind("<Return>", self._key_open)
         self.body.bind("<Down>", self._key_down)
         self.body.bind("<Up>", self._key_up)
+        self.body.bind("<space>", self._key_space)
+        self.body.bind("<Return>", self._key_open)
         self.bind("<Enter>", lambda _e: self.body.focus_set())
         self.bind("<Map>", lambda _e: self.after_idle(self.refresh_view))
         self.bind("<Configure>", lambda _e: self.after_idle(self._layout_cells))
@@ -792,6 +798,37 @@ class DataTable(tk.Frame):
         self.move_selection(-1)
         return "break"
 
+    def _key_space(self, _event=None):
+        self.toggle_current()
+        return "break"
+
+    def _key_open(self, _event=None):
+        self.open_current()
+        return "break"
+
+    def toggle_current(self) -> None:
+        if not self.rows:
+            return
+        if not self.selected:
+            self.move_selection(1)
+            return
+        iid = self.selected[-1]
+        row = self.row(iid)
+        if not row or not row.get("selectable", True):
+            return
+        if self.selectmode == "extended" and iid in self.selected:
+            self.selected = [item for item in self.selected if item != iid]
+            self._paint_selection()
+            if self.on_select:
+                self.on_select()
+            return
+        self.selection_set([iid])
+
+    def open_current(self) -> None:
+        iid = self.selected[0] if self.selected else self.hover_iid
+        if iid:
+            self._open_iid(iid)
+
     def row(self, iid: str) -> dict | None:
         return next((r for r in self.rows if r["iid"] == iid), None)
 
@@ -822,6 +859,7 @@ class DataTable(tk.Frame):
         self.body.configure(scrollregion=self.body.bbox("all") or (0, 0, 0, 0))
 
     def _rebuild_rows(self) -> None:
+        self._hide_tip()
         for child in self.inner.winfo_children():
             child.destroy()
         self._row_widgets = {}
@@ -846,7 +884,7 @@ class DataTable(tk.Frame):
 
     def _make_row(self, index: int, row: dict, max_size: int) -> None:
         iid = row["iid"]
-        bg = ROW_ALT if index % 2 else ROW
+        bg = self._base_bg(row, index)
         wrap = tk.Frame(self.inner, bg=bg, height=self.ROW_H)
         wrap.pack(fill="x")
         wrap.pack_propagate(False)
@@ -854,8 +892,8 @@ class DataTable(tk.Frame):
         check = None
         if self.checkable:
             wrap.grid_columnconfigure(0, weight=0, minsize=36)
-            mark = "✓" if iid in self.selected else ""
-            check = tk.Label(wrap, text=mark, bg=bg, fg=ACCENT, font=FONT_UI_B, width=3)
+            mark = self._check_mark(row, iid)
+            check = tk.Label(wrap, text=mark, bg=bg, fg=self._check_fg(row), font=FONT_UI_B, width=3)
             check.grid(row=0, column=0, sticky="nsew")
         for i, weight in enumerate(self.weights):
             wrap.grid_columnconfigure(i + col_offset, weight=weight, uniform=f"c{id(self)}")
@@ -863,9 +901,7 @@ class DataTable(tk.Frame):
         values = row.get("values") or ()
         size = row.get("size") or 0
         for i, (col, value) in enumerate(zip(self.columns, values)):
-            fg = MUTED if col in {"path", "note", "kind", "detail"} else INK
-            if col == "size":
-                fg = ACCENT if size else MUTED
+            fg = self._cell_fg(row, col, size)
             lbl = tk.Label(
                 wrap,
                 text=str(value),
@@ -896,17 +932,66 @@ class DataTable(tk.Frame):
             bindable.append(check)
         for widget in bindable:
             widget.bind("<Enter>", lambda _e, key=iid: self._hover(key))
-            widget.bind("<Leave>", lambda _e: self._hover(None))
+            widget.bind("<Leave>", lambda _e: self._leave_row())
             widget.bind("<Button-1>", lambda e, key=iid: self._click_iid(e, key))
             widget.bind("<Double-1>", lambda _e, key=iid: self._open_iid(key))
             self._bind_wheel(widget)
+
+    def _base_bg(self, row: dict, index: int) -> str:
+        tone = row.get("tone")
+        if tone == "summary":
+            return "#262018"
+        if tone == "locked":
+            return "#1c1916"
+        if tone == "system":
+            return "#1a1815"
+        return ROW_ALT if index % 2 else ROW
+
+    def _cell_fg(self, row: dict, col: str, size: int) -> str:
+        if row.get("tone") in {"summary", "locked", "system"}:
+            return MUTED
+        if col in {"path", "note", "kind", "detail"}:
+            return MUTED
+        if col == "size":
+            return ACCENT if size else MUTED
+        return INK
+
+    def _check_mark(self, row: dict, iid: str) -> str:
+        if row.get("tone") == "summary":
+            return "Σ"
+        if not row.get("selectable", True):
+            return "–"
+        return "✓" if iid in self.selected else ""
+
+    def _check_fg(self, row: dict) -> str:
+        if row.get("tone") == "summary":
+            return ACCENT
+        if not row.get("selectable", True):
+            return MUTED
+        return ACCENT
 
     def _row_bg(self, iid: str, index: int) -> str:
         if iid in self.selected:
             return SELECT
         if iid == self.hover_iid:
             return ROW_HOVER
-        return ROW_ALT if index % 2 else ROW
+        row = self.row(iid) or {}
+        return self._base_bg(row, index)
+
+    def _leave_row(self) -> None:
+        self._hover(None)
+        self._hide_tip()
+
+    def _hover(self, iid: str | None) -> None:
+        if iid == self.hover_iid:
+            return
+        self.hover_iid = iid
+        self._paint_selection()
+        self._hide_tip()
+        row = self.row(iid) if iid else None
+        path = (row or {}).get("path") or ""
+        if path:
+            self._tip_after = self.after(280, lambda p=path: self._show_tip(p))
 
     def _paint_row_values(self) -> None:
         max_size = max((r.get("size") or 0) for r in self.rows) or 1
@@ -918,10 +1003,7 @@ class DataTable(tk.Frame):
             widgets["values"] = values
             size = row.get("size") or 0
             for lbl, col in zip(widgets["labels"], self.columns):
-                fg = MUTED if col in {"path", "note", "kind", "detail"} else INK
-                if col == "size":
-                    fg = ACCENT if size else MUTED
-                lbl.configure(fg=fg)
+                lbl.configure(fg=self._cell_fg(row, col, size))
             bar = widgets["bar"]
             if size and "size" in self.columns:
                 frac = min(1.0, size / max_size)
@@ -964,13 +1046,41 @@ class DataTable(tk.Frame):
                 lbl.configure(bg=bg)
             check = widgets.get("check")
             if check is not None:
-                check.configure(bg=bg, text="✓" if iid in self.selected else "")
+                row = self.row(iid) or {}
+                check.configure(bg=bg, fg=self._check_fg(row), text=self._check_mark(row, iid))
 
-    def _hover(self, iid: str | None) -> None:
-        if iid == self.hover_iid:
-            return
-        self.hover_iid = iid
-        self._paint_selection()
+    def _show_tip(self, text: str) -> None:
+        self._hide_tip()
+        tip = tk.Toplevel(self)
+        tip.wm_overrideredirect(True)
+        tip.configure(bg=LINE)
+        tk.Label(
+            tip,
+            text=text,
+            bg=SURFACE_2,
+            fg=INK,
+            font=FONT_MONO,
+            padx=8,
+            pady=4,
+        ).pack(padx=1, pady=1)
+        x = self.winfo_pointerx() + 14
+        y = self.winfo_pointery() + 16
+        tip.geometry(f"+{x}+{y}")
+        self._tip = tip
+
+    def _hide_tip(self) -> None:
+        if self._tip_after is not None:
+            try:
+                self.after_cancel(self._tip_after)
+            except tk.TclError:
+                pass
+            self._tip_after = None
+        if self._tip is not None:
+            try:
+                self._tip.destroy()
+            except tk.TclError:
+                pass
+            self._tip = None
 
     def _click_iid(self, event, iid: str) -> None:
         row = self.row(iid)
@@ -1026,16 +1136,24 @@ def confirm_action(parent: tk.Misc, title: str, body: str, confirm_text: str = "
     tk.Label(head, text=title, bg=SURFACE, fg=INK, font=FONT_UI_B, anchor="w").pack(side="left", fill="x", expand=True)
     close_btn = tk.Label(head, text="x", bg=SURFACE, fg=MUTED, font=FONT_UI_B, padx=6, cursor="hand2")
     close_btn.pack(side="right")
-    tk.Label(
+    lines = body.count("\n") + 1
+    box_h = min(max(lines, 6), 14)
+    listing = tk.Text(
         win,
-        text=body,
         bg=SURFACE,
         fg=MUTED,
         font=FONT_SMALL,
-        anchor="w",
-        justify="left",
-        wraplength=420,
-    ).pack(fill="x", padx=22, pady=(0, 16))
+        relief="flat",
+        highlightthickness=0,
+        wrap="word",
+        height=box_h,
+        width=52,
+        padx=0,
+        pady=0,
+    )
+    listing.insert("1.0", body)
+    listing.configure(state="disabled")
+    listing.pack(fill="both", expand=True, padx=22, pady=(0, 16))
 
     actions = tk.Frame(win, bg=SURFACE)
     actions.pack(fill="x", padx=22, pady=(0, 18))
@@ -1070,8 +1188,8 @@ def confirm_action(parent: tk.Misc, title: str, body: str, confirm_text: str = "
     py = root.winfo_rooty()
     pw = root.winfo_width()
     ph = root.winfo_height()
-    ww = max(win.winfo_width(), 460)
-    wh = min(max(win.winfo_height(), 220), max(ph - 40, 220))
+    ww = max(win.winfo_width(), 480)
+    wh = min(max(win.winfo_height(), 240), max(ph - 40, 240))
     win.geometry(f"{ww}x{wh}+{px + (pw - ww) // 2}+{py + (ph - wh) // 2}")
     win.lift()
     win.focus_force()
@@ -1093,7 +1211,7 @@ SCAN_STAGES = (
 
 
 class ScanHUD(tk.Frame):
-    def __init__(self, master: tk.Misc) -> None:
+    def __init__(self, master: tk.Misc, on_cancel: Callable | None = None) -> None:
         super().__init__(master, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
         self.phase = 0.0
         self.elapsed = 0.0
@@ -1122,6 +1240,20 @@ class ScanHUD(tk.Frame):
         self.clock.pack(fill="x")
         self.pct_lbl = tk.Label(right, text="0 %", bg=SURFACE, fg=ACCENT, font=FONT_SMALL, anchor="e")
         self.pct_lbl.pack(fill="x")
+        self.cancel_lbl = tk.Label(
+            right,
+            text="Zrušiť sken",
+            bg=SURFACE,
+            fg=ACCENT,
+            font=FONT_SMALL,
+            anchor="e",
+            cursor="hand2",
+        )
+        if on_cancel:
+            self.cancel_lbl.pack(fill="x", pady=(6, 0))
+            self.cancel_lbl.bind("<Button-1>", lambda _e: on_cancel())
+            self.cancel_lbl.bind("<Enter>", lambda _e: self.cancel_lbl.configure(fg=INK))
+            self.cancel_lbl.bind("<Leave>", lambda _e: self.cancel_lbl.configure(fg=ACCENT))
 
     def reset(self) -> None:
         self.done = False

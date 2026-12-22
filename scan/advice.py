@@ -130,6 +130,10 @@ def advice_summary(brew: dict, archives: dict) -> str:
             f"staré Xcode archívy (viac ako {OLD_ARCHIVE_DAYS} dní): "
             f"{archives['count']} · {format_bytes(int(archives.get('bytes') or 0))}"
         )
+    elif archives.get("ok", True):
+        bits.append("žiadne staré Xcode archívy")
     if not bits:
         return ""
+    if bits == ["žiadne staré Xcode archívy"]:
+        return "Žiadne staré Xcode archívy. brew cleanup teraz nič neuvoľní."
     return "Návrh, nič sa nemaže: " + "  ·  ".join(bits) + ". Spusti to sám, ak to chceš uvoľniť."
